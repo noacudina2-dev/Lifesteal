@@ -304,7 +304,7 @@ jobs:
               }
           
               private static ItemStack heartItem(int amount) {
-                  ItemStack stack = new ItemStack(Items.RED_DYE, amount);
+                  ItemStack stack = new ItemStack(Items.DYE.red(), amount);
                   stack.set(DataComponents.CUSTOM_NAME,
                           Component.literal("❤ Lifesteal Heart").withStyle(ChatFormatting.RED));
                   CompoundTag tag = new CompoundTag();
@@ -314,7 +314,7 @@ jobs:
               }
           
               private static boolean isHeartItem(ItemStack stack) {
-                  if (stack.isEmpty() || !stack.is(Items.RED_DYE)) return false;
+                  if (stack.isEmpty() || !stack.is(Items.DYE.red())) return false;
                   CustomData tag = stack.get(DataComponents.CUSTOM_DATA);
                   return tag != null && tag.copyTag().contains(HEART_TAG);
               }
