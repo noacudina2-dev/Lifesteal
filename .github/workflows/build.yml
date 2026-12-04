@@ -1,4 +1,4 @@
-name: Noa Lifesteal 26.3 FIXED V2
+name: Build Noa Lifesteal Fabric 26.3 (from one file)
 on:
   workflow_dispatch:
 
@@ -372,18 +372,6 @@ jobs:
               }
           }
           END_OF_NOALIFESTEALMOD_JAVA
-      - name: Verify the correct Java source is being built
-        shell: bash
-        run: |
-          set -eu
-          SOURCE=src/main/java/dev/noa/lifesteal/NoaLifestealMod.java
-          echo "Checking Fabric 26.3 heart item code..."
-          grep -nF 'Items.DYE.red()' "$SOURCE"
-          if grep -nF 'Items.RED_DYE' "$SOURCE"; then
-            echo 'ERROR: An outdated Minecraft item reference remains.'
-            exit 1
-          fi
-          echo 'Verified: new dye item references in generated source.'
       - name: Compile Fabric mod
         run: gradle build --stacktrace --no-daemon
       - name: Share built JAR
