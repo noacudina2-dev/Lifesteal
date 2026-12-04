@@ -1,0 +1,382 @@
+name: Build Noa Lifesteal Fabric 26.3 (from one file)
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install Gradle 9.6.0
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.6.0'
+      - name: Generate the complete mod source
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p '.'
+          cat > 'settings.gradle' <<'END_OF_SETTINGS_GRADLE'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'NoaLifesteal-Fabric-26.3'
+          END_OF_SETTINGS_GRADLE
+          mkdir -p '.'
+          cat > 'gradle.properties' <<'END_OF_GRADLE_PROPERTIES'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+          minecraft_version=26.3
+          loom_version=1.17.21
+          loader_version=0.20.1
+          fabric_api_version=0.166.2+26.3
+          mod_version=1.0.0
+          maven_group=dev.noa
+          archives_base_name=NoaLifesteal-Fabric-26.3
+          END_OF_GRADLE_PROPERTIES
+          mkdir -p '.'
+          cat > 'build.gradle' <<'END_OF_BUILD_GRADLE'
+          plugins {
+              id 'net.fabricmc.fabric-loom' version "${loom_version}"
+          }
+          
+          version = project.mod_version
+          group = project.maven_group
+          
+          base {
+              archivesName = project.archives_base_name
+          }
+          
+          repositories { mavenCentral() }
+          
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+          }
+          
+          tasks.withType(JavaCompile).configureEach {
+              options.release = 25
+              options.encoding = 'UTF-8'
+          }
+          
+          processResources {
+              inputs.property 'version', project.version
+              filesMatching('fabric.mod.json') {
+                  expand(version: project.version)
+              }
+          }
+          
+          java {
+              sourceCompatibility = JavaVersion.VERSION_25
+              targetCompatibility = JavaVersion.VERSION_25
+              withSourcesJar()
+          }
+          END_OF_BUILD_GRADLE
+          mkdir -p 'src/main/resources'
+          cat > 'src/main/resources/fabric.mod.json' <<'END_OF_FABRIC_MOD_JSON'
+          {
+            "schemaVersion": 1,
+            "id": "noalifesteal",
+            "version": "${version}",
+            "name": "Noa Lifesteal",
+            "description": "Server-side Lifesteal hearts, trading/withdrawal, and operator-set spawn for Minecraft 26.3.",
+            "authors": ["Noa"],
+            "environment": "server",
+            "entrypoints": {
+              "main": ["dev.noa.lifesteal.NoaLifestealMod"]
+            },
+            "depends": {
+              "fabricloader": ">=0.20.1",
+              "minecraft": "26.3",
+              "java": ">=25",
+              "fabric-api": "*"
+            }
+          }
+          END_OF_FABRIC_MOD_JSON
+          mkdir -p 'src/main/java/dev/noa/lifesteal'
+          cat > 'src/main/java/dev/noa/lifesteal/NoaLifestealMod.java' <<'END_OF_NOALIFESTEALMOD_JAVA'
+          package dev.noa.lifesteal;
+          
+          import com.mojang.brigadier.arguments.IntegerArgumentType;
+          import com.mojang.brigadier.exceptions.CommandSyntaxException;
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+          import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
+          import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
+          import net.fabricmc.fabric.api.event.player.UseItemCallback;
+          import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.ChatFormatting;
+          import net.minecraft.commands.CommandSourceStack;
+          import net.minecraft.commands.Commands;
+          import net.minecraft.core.component.DataComponents;
+          import net.minecraft.core.registries.Registries;
+          import net.minecraft.nbt.CompoundTag;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.resources.ResourceKey;
+          import net.minecraft.resources.Identifier;
+          import net.minecraft.server.level.ServerLevel;
+          import net.minecraft.server.level.ServerPlayer;
+          import net.minecraft.server.permissions.Permissions;
+          import net.minecraft.world.InteractionResult;
+          import net.minecraft.world.entity.item.ItemEntity;
+          import net.minecraft.world.entity.ai.attributes.AttributeInstance;
+          import net.minecraft.world.entity.ai.attributes.Attributes;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.Items;
+          import net.minecraft.world.item.component.CustomData;
+          import net.minecraft.world.level.Level;
+          
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.nio.file.AtomicMoveNotSupportedException;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.nio.file.StandardCopyOption;
+          import java.util.Properties;
+          import java.util.Set;
+          import java.util.UUID;
+          
+          /**
+           * Server-side Minecraft 26.3 / Fabric Lifesteal project.
+           * This source must be built and verified against the MC 26.3/Fabric API toolchain.
+           */
+          public final class NoaLifestealMod implements ModInitializer {
+              private static final int START_HEARTS = 10;
+              private static final int MIN_HEARTS = 1;
+              private static final int MAX_HEARTS = 20;
+              private static final String HEART_TAG = "noalifesteal_heart_v1";
+              private static final String HEART_PREFIX = "heart.";
+              private static final String SPAWN_KEY = "spawn";
+          
+              private static final Properties DATA = new Properties();
+              private static Path savePath;
+          
+              @Override
+              public void onInitialize() {
+                  savePath = FabricLoader.getInstance().getConfigDir().resolve("noa-lifesteal-data.properties");
+                  load();
+          
+                  ServerPlayConnectionEvents.JOIN.register((handler, sender, server) ->
+                          applyMaxHealth(handler.getPlayer(), false));
+                  ServerPlayerEvents.AFTER_RESPAWN.register((oldPlayer, newPlayer, alive) ->
+                          applyMaxHealth(newPlayer, false));
+          
+                  // Drop one physical heart on death. Killer and nearby players have equal access.
+                  ServerLivingEntityEvents.AFTER_DEATH.register((entity, cause) -> {
+                      if (!(entity instanceof ServerPlayer player)) return;
+          
+                      int current = hearts(player.getUUID());
+                      // Avoid farming a permanently one-heart player.
+                      if (current <= MIN_HEARTS) return;
+          
+                      setHearts(player.getUUID(), current - 1);
+                      ServerLevel level = (ServerLevel) player.level();
+                      level.addFreshEntity(new ItemEntity(
+                              level, player.getX(), player.getY() + 0.3, player.getZ(), heartItem(1)));
+                  });
+          
+                  UseItemCallback.EVENT.register((player, level, hand) -> {
+                      ItemStack held = player.getItemInHand(hand);
+                      if (!isHeartItem(held)) return InteractionResult.PASS;
+                      if (!(player instanceof ServerPlayer serverPlayer)) return InteractionResult.PASS;
+          
+                      int count = hearts(serverPlayer.getUUID());
+                      if (count >= MAX_HEARTS) {
+                          serverPlayer.sendSystemMessage(message("Maximum 20 hearts reached.", ChatFormatting.RED));
+                          return InteractionResult.FAIL;
+                      }
+          
+                      // Update server state first, then consume exactly one heart item.
+                      setHearts(serverPlayer.getUUID(), count + 1);
+                      held.shrink(1);
+                      applyMaxHealth(serverPlayer, true);
+                      serverPlayer.sendSystemMessage(message("Heart redeemed! " + (count + 1) + "/20 hearts.", ChatFormatting.GREEN));
+                      return InteractionResult.SUCCESS;
+                  });
+          
+                  CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
+                      dispatcher.register(Commands.literal("heart")
+                              .executes(ctx -> showHearts(ctx.getSource()))
+                              .then(Commands.literal("withdraw")
+                                      .then(Commands.argument("amount", IntegerArgumentType.integer(1, 19))
+                                              .executes(ctx -> withdraw(ctx.getSource(),
+                                                      IntegerArgumentType.getInteger(ctx, "amount"))))));
+          
+                      dispatcher.register(Commands.literal("spawn")
+                              .executes(ctx -> teleportSpawn(ctx.getSource()))
+                              .then(Commands.literal("set")
+                                      .requires(source -> source.permissions().hasPermission(Permissions.COMMANDS_MODERATOR))
+                                      .executes(ctx -> setSpawn(ctx.getSource()))));
+                  });
+              }
+          
+              private static int showHearts(CommandSourceStack source) throws CommandSyntaxException {
+                  ServerPlayer player = source.getPlayerOrException();
+                  source.sendSuccess(() -> message("You have " + hearts(player.getUUID()) + "/20 hearts.", ChatFormatting.RED), false);
+                  return 1;
+              }
+          
+              private static int withdraw(CommandSourceStack source, int amount) throws CommandSyntaxException {
+                  ServerPlayer player = source.getPlayerOrException();
+                  int current = hearts(player.getUUID());
+                  if (current - amount < MIN_HEARTS) {
+                      source.sendFailure(Component.literal("You must keep at least one heart."));
+                      return 0;
+                  }
+          
+                  setHearts(player.getUUID(), current - amount);
+                  applyMaxHealth(player, false);
+          
+                  ItemStack withdrawn = heartItem(amount);
+                  player.getInventory().add(withdrawn);
+                  if (!withdrawn.isEmpty()) {
+                      ServerLevel level = (ServerLevel) player.level();
+                      level.addFreshEntity(new ItemEntity(level, player.getX(), player.getY() + 0.3,
+                              player.getZ(), withdrawn.copy()));
+                  }
+          
+                  source.sendSuccess(() -> message("Withdrew " + amount + " heart(s). " + hearts(player.getUUID())
+                          + "/20 remain.", ChatFormatting.GREEN), false);
+                  return 1;
+              }
+          
+              private static int setSpawn(CommandSourceStack source) throws CommandSyntaxException {
+                  ServerPlayer player = source.getPlayerOrException();
+                  // Dimension | x | y | z | yaw | pitch
+                  String value = player.level().dimension().identifier() + "|"
+                          + player.getX() + "|" + player.getY() + "|" + player.getZ() + "|"
+                          + player.getYRot() + "|" + player.getXRot();
+                  DATA.setProperty(SPAWN_KEY, value);
+                  save();
+                  source.sendSuccess(() -> message("Spawn set here!", ChatFormatting.GREEN), true);
+                  return 1;
+              }
+          
+              private static int teleportSpawn(CommandSourceStack source) throws CommandSyntaxException {
+                  ServerPlayer player = source.getPlayerOrException();
+                  String encoded = DATA.getProperty(SPAWN_KEY);
+                  if (encoded == null || encoded.isBlank()) {
+                      source.sendFailure(Component.literal("Spawn not set. Ask an OP to use /spawn set."));
+                      return 0;
+                  }
+          
+                  try {
+                      String[] parts = encoded.split("\\|");
+                      if (parts.length != 6) throw new IllegalArgumentException("Malformed spawn data");
+          
+                      ResourceKey<Level> key = ResourceKey.create(Registries.DIMENSION, Identifier.parse(parts[0]));
+                      ServerLevel destination = source.getServer().getLevel(key);
+                      if (destination == null) {
+                          source.sendFailure(Component.literal("Spawn dimension is unavailable."));
+                          return 0;
+                      }
+          
+                      player.teleportTo(destination,
+                              Double.parseDouble(parts[1]), Double.parseDouble(parts[2]), Double.parseDouble(parts[3]),
+                              Set.of(), Float.parseFloat(parts[4]), Float.parseFloat(parts[5]), false);
+                      source.sendSuccess(() -> message("Teleported to spawn!", ChatFormatting.GREEN), false);
+                      return 1;
+                  } catch (IllegalArgumentException ex) {
+                      source.sendFailure(Component.literal("Invalid saved spawn: " + ex.getMessage()));
+                      return 0;
+                  }
+              }
+          
+              private static void applyMaxHealth(ServerPlayer player, boolean addHeartHealth) {
+                  AttributeInstance attribute = player.getAttribute(Attributes.MAX_HEALTH);
+                  if (attribute == null) return;
+          
+                  float desiredMaxHealth = hearts(player.getUUID()) * 2.0f;
+                  attribute.setBaseValue(desiredMaxHealth);
+                  float desiredHealth = addHeartHealth ? player.getHealth() + 2.0f : player.getHealth();
+                  player.setHealth(Math.min(desiredHealth, desiredMaxHealth));
+              }
+          
+              private static ItemStack heartItem(int amount) {
+                  ItemStack stack = new ItemStack(Items.RED_DYE, amount);
+                  stack.set(DataComponents.CUSTOM_NAME,
+                          Component.literal("❤ Lifesteal Heart").withStyle(ChatFormatting.RED));
+                  CompoundTag tag = new CompoundTag();
+                  tag.putBoolean(HEART_TAG, true);
+                  stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+                  return stack;
+              }
+          
+              private static boolean isHeartItem(ItemStack stack) {
+                  if (stack.isEmpty() || !stack.is(Items.RED_DYE)) return false;
+                  CustomData tag = stack.get(DataComponents.CUSTOM_DATA);
+                  return tag != null && tag.copyTag().contains(HEART_TAG);
+              }
+          
+              private static Component message(String body, ChatFormatting color) {
+                  return Component.literal("[Noa Lifesteal] ").withStyle(ChatFormatting.GOLD)
+                          .append(Component.literal(body).withStyle(color));
+              }
+          
+              private static synchronized int hearts(UUID id) {
+                  String raw = DATA.getProperty(HEART_PREFIX + id);
+                  if (raw == null) return START_HEARTS;
+                  try {
+                      return Math.max(MIN_HEARTS, Math.min(MAX_HEARTS, Integer.parseInt(raw)));
+                  } catch (NumberFormatException ignored) {
+                      return START_HEARTS;
+                  }
+              }
+          
+              private static synchronized void setHearts(UUID id, int value) {
+                  DATA.setProperty(HEART_PREFIX + id,
+                          Integer.toString(Math.max(MIN_HEARTS, Math.min(MAX_HEARTS, value))));
+                  save();
+              }
+          
+              private static synchronized void load() {
+                  if (savePath == null) return;
+                  try {
+                      if (Files.exists(savePath)) {
+                          try (InputStream input = Files.newInputStream(savePath)) {
+                              DATA.load(input);
+                          }
+                      }
+                  } catch (IOException ex) {
+                      throw new IllegalStateException("Cannot load Lifesteal player data: " + savePath, ex);
+                  }
+              }
+          
+              private static synchronized void save() {
+                  try {
+                      Files.createDirectories(savePath.getParent());
+                      Path temp = savePath.resolveSibling(savePath.getFileName() + ".tmp");
+                      try (OutputStream output = Files.newOutputStream(temp)) {
+                          DATA.store(output, "Noa Lifesteal player data. Include this with world backups.");
+                      }
+                      try {
+                          Files.move(temp, savePath, StandardCopyOption.REPLACE_EXISTING,
+                                  StandardCopyOption.ATOMIC_MOVE);
+                      } catch (AtomicMoveNotSupportedException ex) {
+                          Files.move(temp, savePath, StandardCopyOption.REPLACE_EXISTING);
+                      }
+                  } catch (IOException ex) {
+                      throw new IllegalStateException("Cannot save Lifesteal player data: " + savePath, ex);
+                  }
+              }
+          }
+          END_OF_NOALIFESTEALMOD_JAVA
+      - name: Compile Fabric mod
+        run: gradle build --stacktrace --no-daemon
+      - name: Share built JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: NoaLifesteal-Fabric-26.3-jar
+          path: build/libs/NoaLifesteal-Fabric-26.3-1.0.0.jar
+          if-no-files-found: error
